@@ -1,0 +1,166 @@
+#!/usr/bin/python3
+"""jk - manage Jupyter kernels backed by uv virtualenvs.
+
+  jk add [PATH] [-n NAME] [-d DISPLAY] [--python VER] [PKG ...]
+        Create PATH/.venv (if missing), install ipykernel (+ PKGs), make sure
+        pip exists (so %pip works in notebooks), and register it as a kernel.
+        PATH defaults to the current dir; it may also point at an existing venv.
+  jk ls                     List kernels and flag ones whose python is gone.
+  jk pip NAME ARGS...       Run `uv pip ARGS` against a kernel's python.
+  jk rm NAME [NAME ...]     Unregister kernels (the venv is left alone).
+  jk prune [-y]             Unregister every kernel whose python is missing.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+KERNELS = Path(os.environ.get("JUPYTER_DATA_DIR", Path.home() / ".local/share/jupyter")) / "kernels"
+TTY = sys.stdout.isatty()
+
+
+def color(s, code):
+    return f"\033[{code}m{s}\033[0m" if TTY else s
+
+
+def die(msg):
+    sys.exit(color(f"jk: {msg}", 31))
+
+
+def run(*cmd, quiet=False):
+    if not quiet:
+        print(color("$ " + " ".join(map(str, cmd)), 2))
+    return subprocess.run(list(map(str, cmd)), check=not quiet,
+                          capture_output=quiet).returncode
+
+
+def kernels():
+    """Yield (name, display_name, python_path) for every user kernel."""
+    for spec in sorted(KERNELS.glob("*/kernel.json")):
+        try:
+            data = json.loads(spec.read_text())
+            yield spec.parent.name, data.get("display_name", ""), Path(data["argv"][0])
+        except (ValueError, KeyError, IndexError):
+            yield spec.parent.name, "<unreadable kernel.json>", Path("")
+
+
+def kernel_python(name):
+    for n, _, py in kernels():
+        if n == name:
+            return py
+    die(f"no kernel named '{name}' (see `jk ls`)")
+
+
+def slug(s):
+    return re.sub(r"[^a-z0-9._-]+", "-", s.lower()).strip("-.") or "kernel"
+
+
+def cmd_add(a):
+    target = Path(a.path).expanduser().resolve()
+    if (target / "bin/python").exists():          # pointed straight at a venv
+        venv = target
+    else:
+        venv = target / ".venv"
+    project = venv.parent if venv.name.startswith(".") else venv
+    name = slug(a.name or project.name)
+    display = a.display or f"Python ({name})"
+    py = venv / "bin/python"
+
+    for n, _, kpy in kernels():
+        if n == name and kpy != py and not a.force:
+            die(f"kernel '{name}' already exists and points to {kpy}\n"
+                f"    use -n to pick another name, or --force to overwrite")
+
+    if not shutil.which("uv"):
+        die("uv not found on PATH")
+    if not py.exists():
+        venv.parent.mkdir(parents=True, exist_ok=True)
+        run("uv", "venv", "--seed", *(["--python", a.python] if a.python else []), venv)
+    elif a.python:
+        print(color(f"note: {venv} already exists, ignoring --python", 33))
+
+    run("uv", "pip", "install", "--python", py, "ipykernel", *a.packages)
+    if run(py, "-m", "pip", "--version", quiet=True) != 0:   # uv venvs lack pip
+        run(py, "-m", "ensurepip", "--upgrade")
+    run(py, "-m", "ipykernel", "install", "--user", "--name", name, "--display-name", display)
+    print(color(f"\n✓ kernel '{name}' ({display}) -> {py}", 32))
+
+
+def cmd_ls(a):
+    rows = list(kernels())
+    if not rows:
+        return print(f"no kernels in {KERNELS}")
+    w1 = max(len(r[0]) for r in rows)
+    w2 = max(len(r[1]) for r in rows)
+    for name, display, py in rows:
+        ok = py.is_file()
+        mark = color("✓", 32) if ok else color("✗ missing", 31)
+        print(f"{name:<{w1}}  {display:<{w2}}  {py}  {mark}")
+
+
+def cmd_pip(a):
+    py = kernel_python(a.name)
+    if not py.is_file():
+        die(f"{py} no longer exists")
+    sys.exit(subprocess.run(["uv", "pip", *a.args, "--python", str(py)]).returncode)
+
+
+def cmd_rm(a):
+    for name in a.names:
+        py = kernel_python(name)
+        shutil.rmtree(KERNELS / name)
+        print(f"removed kernel '{name}' (venv left at {py.parent.parent})")
+
+
+def cmd_prune(a):
+    dead = [(n, py) for n, _, py in kernels() if not py.is_file()]
+    if not dead:
+        return print("nothing to prune")
+    for n, py in dead:
+        print(f"  {n}  ->  {py}")
+    if not a.yes and input(f"remove these {len(dead)} kernel(s)? [y/N] ").lower() != "y":
+        return
+    for n, _ in dead:
+        shutil.rmtree(KERNELS / n)
+    print(f"pruned {len(dead)}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="jk", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("add", aliases=["new"], help="create/register a venv kernel")
+    s.add_argument("path", nargs="?", default=".", help="project dir or venv (default: .)")
+    s.add_argument("-n", "--name", help="kernel name (default: project dir name)")
+    s.add_argument("-d", "--display", help='display name (default: "Python (<name>)")')
+    s.add_argument("--python", help="python version for a new venv, e.g. 3.11")
+    s.add_argument("--force", action="store_true", help="overwrite a same-named kernel")
+    s.add_argument("packages", nargs="*", help="extra packages to install")
+    s.set_defaults(fn=cmd_add)
+
+    sub.add_parser("ls", aliases=["list"], help="list kernels").set_defaults(fn=cmd_ls)
+
+    s = sub.add_parser("pip", help="uv pip against a kernel, e.g. jk pip NAME install torch")
+    s.add_argument("name")
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_pip)
+
+    s = sub.add_parser("rm", help="unregister kernels")
+    s.add_argument("names", nargs="+")
+    s.set_defaults(fn=cmd_rm)
+
+    s = sub.add_parser("prune", help="unregister kernels whose python is gone")
+    s.add_argument("-y", "--yes", action="store_true")
+    s.set_defaults(fn=cmd_prune)
+
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
